@@ -3,20 +3,50 @@
 
 const std = @import("std");
 const scan = @import("scan.zig");
+const tui = @import("tui.zig");
+
+const usage =
+    \\Usage: skillseek [root]
+    \\
+    \\Scans root (default: .) for AGENTS.md, CLAUDE.md and skills/*/SKILL.md files,
+    \\then opens a terminal picker for editing identical copies together.
+    \\
+    \\Keys: j/k or arrows move, enter edits, r rescans, q quits.
+    \\Editor: $VISUAL, then $EDITOR.
+    \\
+;
 
 pub fn main(init: std.process.Init) !void {
+    run(init) catch |err| switch (err) {
+        error.NotATerminal => std.process.fatal(
+            "skillseek needs a terminal on stdin and stdout",
+            .{},
+        ),
+        error.EditorNotSet => std.process.fatal(
+            "set $EDITOR or $VISUAL to the editor to use",
+            .{},
+        ),
+        else => {
+            std.debug.print("skillseek: {t}\n", .{err});
+            std.process.exit(1);
+        },
+    };
+}
+
+fn run(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const root = if (args.len > 1) args[1] else ".";
+    if (args.len > 2) {
+        std.debug.print("{s}", .{usage});
+        return error.TooManyArguments;
+    }
+    const root = if (args.len == 2) args[1] else ".";
+    if (std.mem.eql(u8, root, "-h") or std.mem.eql(u8, root, "--help")) {
+        std.debug.print("{s}", .{usage});
+        return;
+    }
 
     var collection = try scan.scan(init.gpa, init.io, root);
     defer collection.deinit(init.gpa);
-
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer: std.Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
-    const writer = &stdout_writer.interface;
-    for (collection.entries.items) |entry| {
-        try writer.print("{s}\n", .{entry.path});
-    }
-    try writer.flush();
+    try tui.run(init.gpa, init.io, &collection, init.environ_map);
 }

@@ -193,11 +193,21 @@ const Walker = struct {
                 self.pop();
                 continue;
             };
-            switch (entry.kind) {
+            var kind = entry.kind;
+            if (kind == .unknown) {
+                // Some filesystems leave the type out of the directory entry.
+                const stat = dir.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch {
+                    self.skipped += 1;
+                    continue;
+                };
+                kind = stat.kind;
+            }
+            switch (kind) {
                 .directory => {
                     if (shouldPrune(entry.name)) continue;
+                    // `push` releases both on failure, so the caller must not
+                    // also free the path on an error return.
                     const child_path = try std.fs.path.join(self.gpa, &.{ dir_path, entry.name });
-                    errdefer self.gpa.free(child_path);
                     const child_dir = dir.openDir(self.io, entry.name, .{ .iterate = true }) catch |err| switch (err) {
                         error.AccessDenied, error.PermissionDenied => {
                             self.gpa.free(child_path);
