@@ -11,7 +11,8 @@ const usage =
     \\Scans root (default: .) for AGENTS.md, CLAUDE.md and skills/*/SKILL.md files,
     \\then opens a terminal picker for editing identical copies together.
     \\
-    \\Keys: j/k or arrows move, enter edits, r rescans, q quits.
+    \\Keys: j/k or arrows move, enter opens a file or folds a directory,
+    \\h/l fold, g/G jump, r rescans, q quits.
     \\Editor: $VISUAL, then $EDITOR.
     \\
 ;

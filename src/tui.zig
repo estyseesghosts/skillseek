@@ -370,7 +370,7 @@ fn render(
     try writeLine(writer, &first, header, width, .bold);
     const summary = try std.fmt.bufPrint(
         &line_buffer,
-        "{d} files  {d} copies  {d} skipped",
+        "{d} unique files  {d} copies  {d} skipped",
         .{
             collection.groups.items.len,
             collection.entries.items.len,
@@ -671,7 +671,12 @@ const Terminal = struct {
         raw.cc[@backingInt(std.posix.V.TIME)] = 0;
         try std.posix.tcsetattr(fd, .NOW, raw);
         errdefer std.posix.tcsetattr(fd, .NOW, original) catch {};
-        try Io.File.stdout().writeStreamingAll(io, enter_sequence);
+        Io.File.stdout().writeStreamingAll(io, enter_sequence) catch |err| {
+            // A partial write may have hidden the cursor or entered the
+            // alternate screen; undo that before reporting the failure.
+            Io.File.stdout().writeStreamingAll(io, leave_sequence) catch {};
+            return err;
+        };
         return .{ .original = original, .active = true };
     }
 
