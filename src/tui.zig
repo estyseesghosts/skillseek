@@ -24,12 +24,27 @@ const leave_sequence = "\x1b[?25h\x1b[?1049l";
 
 const Style = enum { plain, bold, dim, selected };
 
-const Action = enum { none, quit, up, down, page_up, page_down, home, end, edit, rescan };
+const Action = enum {
+    none,
+    quit,
+    up,
+    down,
+    page_up,
+    page_down,
+    home,
+    end,
+    edit,
+    expand,
+    collapse,
+    rescan,
+};
 
 const Key = union(enum) {
     char: u8,
     up,
     down,
+    left,
+    right,
     page_up,
     page_down,
     home,
@@ -44,6 +59,21 @@ const View = struct {
     top: usize = 0,
     /// Rows the tree viewport can show.
     height: usize = 1,
+};
+
+/// The tree plus the state that decides which of its rows are visible.
+const Display = struct {
+    tree: tree.Tree,
+    /// One flag per tree node. Directories start collapsed.
+    expanded: std.ArrayList(bool) = .empty,
+    rows: std.ArrayList(tree.Row) = .empty,
+
+    fn deinit(self: *Display, gpa: Allocator) void {
+        self.rows.deinit(gpa);
+        self.expanded.deinit(gpa);
+        self.tree.deinit(gpa);
+        self.* = undefined;
+    }
 };
 
 /// Opens the picker and blocks until the user quits.
@@ -62,13 +92,9 @@ pub fn run(
     var editor_command = try editor_mod.Command.resolve(gpa, environ_map);
     defer editor_command.deinit(gpa);
 
-    var rows = try tree.build(gpa, collection.entries.items);
-    defer rows.deinit(gpa);
-    var file_rows: std.ArrayList(usize) = .empty;
-    defer file_rows.deinit(gpa);
-    try collectFileRows(gpa, rows.items, &file_rows);
-
-    var selected: ?usize = if (file_rows.items.len > 0) 0 else null;
+    var display = try buildDisplay(gpa, collection);
+    defer display.deinit(gpa);
+    var selected: usize = firstFileRow(display.rows.items) orelse 0;
     var view: View = .{};
     var status: std.ArrayList(u8) = .empty;
     defer status.deinit(gpa);
@@ -78,73 +104,189 @@ pub fn run(
     defer terminal.leave(io);
 
     while (true) {
-        const selected_row: ?usize = if (selected) |ordinal| file_rows.items[ordinal] else null;
-        try render(io, collection, rows.items, selected_row, &view, status.items);
+        const selected_row = selectedRow(display.rows.items, selected);
+        try render(io, collection, display.rows.items, selected_row, &view, status.items);
 
         const action = actionOf(try readKey());
         switch (action) {
             .none => {},
             .quit => return,
-            .up => {
-                if (selected) |ordinal| selected = ordinal -| 1;
-            },
+            .up => selected -|= 1,
             .down => {
-                if (selected) |ordinal| selected = @min(ordinal + 1, file_rows.items.len - 1);
+                if (display.rows.items.len > 0) {
+                    selected = @min(selected + 1, display.rows.items.len - 1);
+                }
             },
-            .page_up => {
-                if (selected) |ordinal| selected = ordinal -| view.height;
-            },
+            .page_up => selected -|= view.height,
             .page_down => {
-                // A non-null selection means there is at least one file row.
-                if (selected) |ordinal| selected = @min(ordinal + view.height, file_rows.items.len - 1);
+                if (display.rows.items.len > 0) {
+                    selected = @min(selected + view.height, display.rows.items.len - 1);
+                }
             },
-            .home => {
-                if (file_rows.items.len > 0) selected = 0;
-            },
+            .home => selected = 0,
             .end => {
-                if (file_rows.items.len > 0) selected = file_rows.items.len - 1;
+                if (display.rows.items.len > 0) selected = display.rows.items.len - 1;
+            },
+            .expand, .collapse => {
+                const row_index = selectedRow(display.rows.items, selected) orelse continue;
+                switch (display.rows.items[row_index]) {
+                    .dir => |dir| {
+                        const want = action == .expand;
+                        if (display.expanded.items[dir.node] != want) {
+                            display.expanded.items[dir.node] = want;
+                            try refreshRows(gpa, &display, collection);
+                            selected = row_index;
+                        }
+                    },
+                    .file => {},
+                }
             },
             .edit => {
-                const ordinal = selected orelse continue;
-                const entry_index = rows.items[file_rows.items[ordinal]].file.entry;
-                terminal.leave(io);
-                const result = editor_mod.editEntry(
-                    gpa,
-                    io,
-                    collection,
-                    entry_index,
-                    editor_command.argv,
-                );
-                terminal = try Terminal.enter(io, original_termios);
-                if (result) |outcome| {
-                    try reportEdit(gpa, &status, outcome);
-                } else |err| {
-                    try setStatus(gpa, &status, "edit failed: {t}", .{err});
+                const row_index = selectedRow(display.rows.items, selected) orelse continue;
+                switch (display.rows.items[row_index]) {
+                    .dir => |dir| {
+                        display.expanded.items[dir.node] = !display.expanded.items[dir.node];
+                        try refreshRows(gpa, &display, collection);
+                        selected = row_index;
+                    },
+                    .file => |file| {
+                        const entry_index = file.entry;
+                        terminal.leave(io);
+                        const result = editor_mod.editEntry(
+                            gpa,
+                            io,
+                            collection,
+                            entry_index,
+                            editor_command.argv,
+                        );
+                        terminal = try Terminal.enter(io, original_termios);
+                        if (result) |outcome| {
+                            try reportEdit(gpa, &status, outcome);
+                        } else |err| {
+                            try setStatus(gpa, &status, "edit failed: {t}", .{err});
+                        }
+                        try refreshRows(gpa, &display, collection);
+                        selected = rowForEntry(
+                            display.rows.items,
+                            collection.entries.items,
+                            entry_index,
+                        ) orelse @min(row_index, display.rows.items.len -| 1);
+                    },
                 }
             },
             .rescan => {
-                const fresh = scan.scan(gpa, io, collection.root) catch |err| {
+                var fresh_collection = scan.scan(gpa, io, collection.root) catch |err| {
                     try setStatus(gpa, &status, "rescan failed: {t}", .{err});
                     continue;
                 };
-                const fresh_rows = tree.build(gpa, fresh.entries.items) catch |err| {
-                    var failed = fresh;
-                    failed.deinit(gpa);
+                const fresh_display = buildDisplay(gpa, &fresh_collection) catch |err| {
+                    fresh_collection.deinit(gpa);
                     try setStatus(gpa, &status, "rescan failed: {t}", .{err});
                     continue;
                 };
+                display.deinit(gpa);
                 collection.deinit(gpa);
-                collection.* = fresh;
-                rows.deinit(gpa);
-                rows = fresh_rows;
-                file_rows.clearRetainingCapacity();
-                try collectFileRows(gpa, rows.items, &file_rows);
-                selected = if (file_rows.items.len > 0) 0 else null;
+                collection.* = fresh_collection;
+                display = fresh_display;
+                selected = firstFileRow(display.rows.items) orelse 0;
                 view = .{};
-                try setStatus(gpa, &status, "rescanned: {d} files", .{collection.entries.items.len});
+                try setStatus(gpa, &status, "rescanned: {d} files, {d} copies", .{
+                    collection.groups.items.len,
+                    collection.entries.items.len,
+                });
             },
         }
     }
+}
+
+fn buildDisplay(gpa: Allocator, collection: *const scan.Collection) !Display {
+    var display: Display = .{ .tree = try tree.Tree.build(gpa, collection.entries.items) };
+    errdefer display.tree.deinit(gpa);
+    try display.expanded.resize(gpa, display.tree.nodes.items.len);
+    @memset(display.expanded.items, false);
+    errdefer display.expanded.deinit(gpa);
+    display.rows = try display.tree.flatten(gpa, display.expanded.items);
+    errdefer display.rows.deinit(gpa);
+    try compactDuplicates(
+        gpa,
+        &display.rows,
+        collection.entries.items,
+        collection.groups.items.len,
+    );
+    return display;
+}
+
+/// Re-flattens the rows after an edit, when grouping may have changed.
+fn refreshRows(gpa: Allocator, display: *Display, collection: *const scan.Collection) !void {
+    var fresh = try display.tree.flatten(gpa, display.expanded.items);
+    errdefer fresh.deinit(gpa);
+    try compactDuplicates(gpa, &fresh, collection.entries.items, collection.groups.items.len);
+    display.rows.deinit(gpa);
+    display.rows = fresh;
+}
+
+/// Drops every file row whose group is already shown earlier in the list.
+///
+/// All copies of a group stay in the collection; only the listing is reduced,
+/// so editing the visible copy still updates every one of them.
+fn compactDuplicates(
+    gpa: Allocator,
+    rows: *std.ArrayList(tree.Row),
+    entries: []const scan.Entry,
+    group_count: usize,
+) !void {
+    if (group_count == 0) return;
+    const seen = try gpa.alloc(bool, group_count);
+    defer gpa.free(seen);
+    @memset(seen, false);
+
+    var write: usize = 0;
+    for (rows.items) |row| {
+        switch (row) {
+            .file => |file| {
+                const group = entries[file.entry].group;
+                if (seen[group]) continue;
+                seen[group] = true;
+            },
+            .dir => {},
+        }
+        rows.items[write] = row;
+        write += 1;
+    }
+    rows.items.len = write;
+}
+
+fn selectedRow(rows: []const tree.Row, selected: usize) ?usize {
+    if (rows.len == 0) return null;
+    return @min(selected, rows.len - 1);
+}
+
+fn firstFileRow(rows: []const tree.Row) ?usize {
+    for (rows, 0..) |row, index| {
+        switch (row) {
+            .file => return index,
+            .dir => {},
+        }
+    }
+    return null;
+}
+
+/// Finds the row showing `entry_index`, or another row of the same group.
+fn rowForEntry(rows: []const tree.Row, entries: []const scan.Entry, entry_index: usize) ?usize {
+    for (rows, 0..) |row, index| {
+        switch (row) {
+            .file => |file| if (file.entry == entry_index) return index,
+            .dir => {},
+        }
+    }
+    const group = entries[entry_index].group;
+    for (rows, 0..) |row, index| {
+        switch (row) {
+            .file => |file| if (entries[file.entry].group == group) return index,
+            .dir => {},
+        }
+    }
+    return null;
 }
 
 fn reportEdit(gpa: Allocator, status: *std.ArrayList(u8), outcome: editor_mod.Outcome) !void {
@@ -172,18 +314,14 @@ fn setStatus(
     try status.print(gpa, fmt, args);
 }
 
-fn collectFileRows(gpa: Allocator, rows: []const tree.Row, file_rows: *std.ArrayList(usize)) !void {
-    for (rows, 0..) |row, index| {
-        if (tree.entryIndex(row) != null) try file_rows.append(gpa, index);
-    }
-}
-
 fn actionOf(key: Key) Action {
     return switch (key) {
         .char => |c| switch (c) {
             'q', 3 => .quit,
             'j' => .down,
             'k' => .up,
+            'h' => .collapse,
+            'l' => .expand,
             'g' => .home,
             'G' => .end,
             'r' => .rescan,
@@ -192,6 +330,8 @@ fn actionOf(key: Key) Action {
         },
         .up => .up,
         .down => .down,
+        .left => .collapse,
+        .right => .expand,
         .page_up => .page_up,
         .page_down => .page_down,
         .home => .home,
@@ -230,10 +370,10 @@ fn render(
     try writeLine(writer, &first, header, width, .bold);
     const summary = try std.fmt.bufPrint(
         &line_buffer,
-        "{d} files  {d} groups  {d} skipped",
+        "{d} files  {d} copies  {d} skipped",
         .{
-            collection.entries.items.len,
             collection.groups.items.len,
+            collection.entries.items.len,
             collection.skipped,
         },
     );
@@ -253,16 +393,20 @@ fn render(
     var row_index = view.top;
     while (row_index < end and drawn < tree_height) : (row_index += 1) {
         const row = rows[row_index];
+        const is_selected = selected_row == row_index;
         switch (row) {
             .dir => |dir| {
                 var indent_buffer: [512]u8 = undefined;
                 const indent = indentSpaces(&indent_buffer, dir.depth);
+                const marker = if (dir.expanded) "\u{25be} " else "\u{25b8} ";
+                const bullet = if (is_selected) "\u{25cf} " else "";
                 const text = try std.fmt.bufPrint(
                     &line_buffer,
-                    "{s}{s}/",
-                    .{ indent, truncateToWidth(dir.name, width) },
+                    "{s}{s}{s}{s}/",
+                    .{ indent, bullet, marker, truncateToWidth(dir.name, width) },
                 );
-                try writeLine(writer, &first, text, width, .bold);
+                const style: Style = if (is_selected) .selected else .bold;
+                try writeLine(writer, &first, text, width, style);
             },
             .file => |file| {
                 const entry = collection.entries.items[file.entry];
@@ -271,19 +415,18 @@ fn render(
                 var indent_buffer: [512]u8 = undefined;
                 const indent = indentSpaces(&indent_buffer, file.depth);
                 const name = truncateToWidth(entry.name, width);
-                const is_selected = selected_row == row_index;
-                const marker = if (is_selected) "\u{25cf} " else "";
+                const bullet = if (is_selected) "\u{25cf} " else "";
                 const text = if (group.count > 1)
                     try std.fmt.bufPrint(
                         &line_buffer,
                         "{s}{s}{s}  {s}  x{d}",
-                        .{ indent, marker, name, hex[0..8], group.count },
+                        .{ indent, bullet, name, hex[0..8], group.count },
                     )
                 else
                     try std.fmt.bufPrint(
                         &line_buffer,
                         "{s}{s}{s}  {s}",
-                        .{ indent, marker, name, hex[0..8] },
+                        .{ indent, bullet, name, hex[0..8] },
                     );
                 const style: Style = if (is_selected) .selected else .plain;
                 try writeLine(writer, &first, text, width, style);
@@ -295,12 +438,8 @@ fn render(
         try writeLine(writer, &first, "", width, .plain);
     }
 
-    if (status.len > 0) {
-        try writeLine(writer, &first, status, width, .plain);
-    } else {
-        try writeLine(writer, &first, "", width, .plain);
-    }
-    try writeLine(writer, &first, "j/k move  enter edit  r rescan  q quit", width, .dim);
+    try writeLine(writer, &first, status, width, .plain);
+    try writeLine(writer, &first, "j/k move  enter open  h/l fold  r rescan  q quit", width, .dim);
     try writer.flush();
 }
 
@@ -467,6 +606,8 @@ fn readEscape(fd: std.posix.fd_t) !Key {
         return switch (byte[0]) {
             'A' => .up,
             'B' => .down,
+            'C' => .right,
+            'D' => .left,
             'H' => .home,
             'F' => .end,
             else => .unknown,
@@ -488,6 +629,8 @@ fn readEscape(fd: std.posix.fd_t) !Key {
             ';' => {},
             'A' => return .up,
             'B' => return .down,
+            'C' => return .right,
+            'D' => return .left,
             'H' => return .home,
             'F' => return .end,
             '~' => {
@@ -560,4 +703,42 @@ test "actionOf maps movement keys" {
     try std.testing.expectEqual(Action.down, actionOf(.down));
     try std.testing.expectEqual(Action.quit, actionOf(.{ .char = 'q' }));
     try std.testing.expectEqual(Action.edit, actionOf(.enter));
+    try std.testing.expectEqual(Action.expand, actionOf(.right));
+    try std.testing.expectEqual(Action.collapse, actionOf(.{ .char = 'h' }));
+}
+
+test "compactDuplicates keeps one row per group" {
+    const gpa = std.testing.allocator;
+    const entries = [_]scan.Entry{
+        fakeEntry("a/AGENTS.md", 0),
+        fakeEntry("b/AGENTS.md", 0),
+        fakeEntry("c/CLAUDE.md", 1),
+    };
+    var rows: std.ArrayList(tree.Row) = .empty;
+    defer rows.deinit(gpa);
+    try rows.appendSlice(gpa, &.{
+        .{ .dir = .{ .node = 0, .depth = 0, .name = "a", .expanded = false } },
+        .{ .file = .{ .entry = 0, .depth = 1 } },
+        .{ .dir = .{ .node = 1, .depth = 0, .name = "b", .expanded = false } },
+        .{ .file = .{ .entry = 1, .depth = 1 } },
+        .{ .dir = .{ .node = 2, .depth = 0, .name = "c", .expanded = false } },
+        .{ .file = .{ .entry = 2, .depth = 1 } },
+    });
+
+    try compactDuplicates(gpa, &rows, &entries, 2);
+
+    try std.testing.expectEqual(@as(usize, 5), rows.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rows.items[1].file.entry);
+    try std.testing.expectEqual(@as(usize, 2), rows.items[4].file.entry);
+}
+
+fn fakeEntry(rel_path: []const u8, group: usize) scan.Entry {
+    return .{
+        // The test never writes through `path`; it only satisfies the owned-slice field.
+        .path = @constCast(rel_path),
+        .rel_path = rel_path,
+        .name = std.fs.path.basename(rel_path),
+        .digest = std.mem.zeroes(scan.Digest),
+        .group = group,
+    };
 }

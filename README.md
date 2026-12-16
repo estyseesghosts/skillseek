@@ -29,11 +29,16 @@ $ skillseek [root]
 and unreadable directories are counted in the header instead of aborting the
 scan.
 
+Every directory starts collapsed. Files that are identical (same name and
+hash) are listed once with a copy count (`x3`); editing that row updates all
+of them.
+
 ## Keys
 
 *   `j` / `k` or the arrow keys move the selection.
-*   `g` / `G` jump to the first or last file.
-*   `Enter` opens the selected file in the editor.
+*   `Enter` opens a file in the editor, or folds a directory open or shut.
+*   `h` / `l` or the left and right arrows fold and unfold a directory.
+*   `g` / `G` jump to the first or last row.
 *   `r` rescans the root.
 *   `q` or `Ctrl-C` quits.
 

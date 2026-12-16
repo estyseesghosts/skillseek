@@ -1,71 +1,179 @@
-//! Turns a path-sorted file list into indented tree rows.
+//! Turns a path-sorted file list into a collapsible directory tree.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 
 const scan = @import("scan.zig");
 
-/// One display line: a directory header or a target file.
-pub const Row = union(enum) {
-    dir: struct { depth: usize, name: []const u8 },
-    file: struct { depth: usize, entry: usize },
+/// One node of the directory tree. Node 0 is the root and is never displayed.
+pub const Node = struct {
+    /// Path component. Borrowed from an entry path; empty for the root.
+    name: []const u8,
+    parent: ?usize,
+    /// Children in path order, directories and files interleaved.
+    children: std.ArrayList(Child) = .empty,
 };
 
-pub const Rows = struct {
-    items: []Row,
+pub const Child = union(enum) {
+    dir: usize,
+    file: usize,
+};
 
-    pub fn deinit(self: *Rows, gpa: Allocator) void {
-        gpa.free(self.items);
+pub const Tree = struct {
+    nodes: std.ArrayList(Node) = .empty,
+
+    pub fn deinit(self: *Tree, gpa: Allocator) void {
+        for (self.nodes.items) |*node| node.children.deinit(gpa);
+        self.nodes.deinit(gpa);
         self.* = undefined;
     }
+
+    /// Builds a tree from `entries`, which must be sorted by path.
+    pub fn build(gpa: Allocator, entries: []const scan.Entry) Allocator.Error!Tree {
+        var tree: Tree = .{};
+        errdefer tree.deinit(gpa);
+        try tree.nodes.append(gpa, .{ .name = "", .parent = null });
+
+        var chain: std.ArrayList(usize) = .empty;
+        defer chain.deinit(gpa);
+        var previous: std.ArrayList([]const u8) = .empty;
+        defer previous.deinit(gpa);
+        var current: std.ArrayList([]const u8) = .empty;
+        defer current.deinit(gpa);
+
+        for (entries, 0..) |entry, entry_index| {
+            current.clearRetainingCapacity();
+            if (std.fs.path.dirname(entry.rel_path)) |dir_part| {
+                var components = std.mem.splitScalar(u8, dir_part, std.fs.path.sep);
+                while (components.next()) |component| try current.append(gpa, component);
+            }
+
+            var common: usize = 0;
+            while (common < previous.items.len and
+                common < current.items.len and
+                std.mem.eql(u8, previous.items[common], current.items[common]))
+            {
+                common += 1;
+            }
+            chain.shrinkRetainingCapacity(common);
+
+            for (current.items[common..]) |component| {
+                const parent = if (chain.items.len == 0) 0 else chain.items[chain.items.len - 1];
+                const node_index = tree.nodes.items.len;
+                try tree.nodes.append(gpa, .{ .name = component, .parent = parent });
+                try tree.nodes.items[parent].children.append(gpa, .{ .dir = node_index });
+                try chain.append(gpa, node_index);
+            }
+
+            const parent = if (chain.items.len == 0) 0 else chain.items[chain.items.len - 1];
+            try tree.nodes.items[parent].children.append(gpa, .{ .file = entry_index });
+
+            previous.clearRetainingCapacity();
+            try previous.appendSlice(gpa, current.items);
+        }
+        return tree;
+    }
+
+    /// Returns the visible rows in display order.
+    ///
+    /// `expanded` has one flag per node and must be `nodes.items.len` long.
+    /// The root is always expanded; every other directory is expanded only
+    /// when its flag is set.
+    pub fn flatten(
+        self: *const Tree,
+        gpa: Allocator,
+        expanded: []const bool,
+    ) Allocator.Error!std.ArrayList(Row) {
+        assert(expanded.len == self.nodes.items.len);
+        var rows: std.ArrayList(Row) = .empty;
+        errdefer rows.deinit(gpa);
+
+        const Frame = struct { node: usize, depth: usize, next_child: usize };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(gpa);
+        try stack.append(gpa, .{ .node = 0, .depth = 0, .next_child = 0 });
+
+        while (stack.items.len > 0) {
+            const frame = &stack.items[stack.items.len - 1];
+            const node = &self.nodes.items[frame.node];
+            if (frame.next_child >= node.children.items.len) {
+                _ = stack.pop();
+                continue;
+            }
+            const child = node.children.items[frame.next_child];
+            frame.next_child += 1;
+            switch (child) {
+                .dir => |dir_index| {
+                    const is_expanded = expanded[dir_index];
+                    try rows.append(gpa, .{ .dir = .{
+                        .node = dir_index,
+                        .depth = frame.depth,
+                        .name = self.nodes.items[dir_index].name,
+                        .expanded = is_expanded,
+                    } });
+                    if (is_expanded) {
+                        try stack.append(gpa, .{
+                            .node = dir_index,
+                            .depth = frame.depth + 1,
+                            .next_child = 0,
+                        });
+                    }
+                },
+                .file => |entry_index| {
+                    try rows.append(gpa, .{ .file = .{
+                        .entry = entry_index,
+                        .depth = frame.depth,
+                    } });
+                },
+            }
+        }
+        return rows;
+    }
 };
 
-/// Builds one row per directory that leads to a target and one row per target.
-///
-/// `entries` must be sorted by path, as `scan.scan` returns them. Directory
-/// rows appear once, in path order, before their contents.
-pub fn build(gpa: Allocator, entries: []const scan.Entry) Allocator.Error!Rows {
-    var rows: std.ArrayList(Row) = .empty;
-    errdefer rows.deinit(gpa);
-    var previous: std.ArrayList([]const u8) = .empty;
-    defer previous.deinit(gpa);
-    var current: std.ArrayList([]const u8) = .empty;
-    defer current.deinit(gpa);
+/// One display line.
+pub const Row = union(enum) {
+    dir: DirRow,
+    file: FileRow,
+};
 
-    for (entries, 0..) |entry, entry_index| {
-        current.clearRetainingCapacity();
-        if (std.fs.path.dirname(entry.rel_path)) |dir_part| {
-            var components = std.mem.splitScalar(u8, dir_part, std.fs.path.sep);
-            while (components.next()) |component| try current.append(gpa, component);
-        }
+pub const DirRow = struct {
+    /// Index into `Tree.nodes`.
+    node: usize,
+    depth: usize,
+    name: []const u8,
+    expanded: bool,
+};
 
-        var common: usize = 0;
-        while (common < previous.items.len and
-            common < current.items.len and
-            std.mem.eql(u8, previous.items[common], current.items[common]))
-        {
-            common += 1;
-        }
-        for (current.items[common..], common..) |name, depth| {
-            try rows.append(gpa, .{ .dir = .{ .depth = depth, .name = name } });
-        }
-        try rows.append(gpa, .{ .file = .{ .depth = current.items.len, .entry = entry_index } });
+pub const FileRow = struct {
+    /// Index into `scan.Collection.entries`.
+    entry: usize,
+    depth: usize,
+};
 
-        previous.clearRetainingCapacity();
-        try previous.appendSlice(gpa, current.items);
-    }
-    return .{ .items = try rows.toOwnedSlice(gpa) };
-}
-
-/// Returns the entry index of a file row, or null for a directory row.
-pub fn entryIndex(row: Row) ?usize {
-    return switch (row) {
-        .file => |file| file.entry,
-        .dir => null,
+test "flatten shows only the top level when collapsed" {
+    const gpa = std.testing.allocator;
+    const entries = [_]scan.Entry{
+        fakeEntry("AGENTS.md"),
+        fakeEntry("a/AGENTS.md"),
+        fakeEntry("a/b/CLAUDE.md"),
     };
+    var tree_model = try Tree.build(gpa, &entries);
+    defer tree_model.deinit(gpa);
+    const expanded = try gpa.alloc(bool, tree_model.nodes.items.len);
+    defer gpa.free(expanded);
+    @memset(expanded, false);
+
+    var rows = try tree_model.flatten(gpa, expanded);
+    defer rows.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try expectFile(rows.items[0], 0, "AGENTS.md", &entries);
+    try expectDir(rows.items[1], 0, "a", false);
 }
 
-test "build nests directories once" {
+test "flatten walks expanded directories in path order" {
     const gpa = std.testing.allocator;
     const entries = [_]scan.Entry{
         fakeEntry("AGENTS.md"),
@@ -74,41 +182,52 @@ test "build nests directories once" {
         fakeEntry("a/skills/x/SKILL.md"),
         fakeEntry("c/SKILL.md"),
     };
-    var rows = try build(gpa, &entries);
+    var tree_model = try Tree.build(gpa, &entries);
+    defer tree_model.deinit(gpa);
+    const expanded = try gpa.alloc(bool, tree_model.nodes.items.len);
+    defer gpa.free(expanded);
+    @memset(expanded, true);
+
+    var rows = try tree_model.flatten(gpa, expanded);
     defer rows.deinit(gpa);
 
-    const expected = [_]struct { dir: bool, depth: usize, name: []const u8 }{
-        .{ .dir = false, .depth = 0, .name = "AGENTS.md" },
-        .{ .dir = true, .depth = 0, .name = "a" },
-        .{ .dir = false, .depth = 1, .name = "AGENTS.md" },
-        .{ .dir = true, .depth = 1, .name = "b" },
-        .{ .dir = false, .depth = 2, .name = "CLAUDE.md" },
-        .{ .dir = true, .depth = 1, .name = "skills" },
-        .{ .dir = true, .depth = 2, .name = "x" },
-        .{ .dir = false, .depth = 3, .name = "SKILL.md" },
-        .{ .dir = true, .depth = 0, .name = "c" },
-        .{ .dir = false, .depth = 1, .name = "SKILL.md" },
-    };
-    try std.testing.expectEqual(expected.len, rows.items.len);
-    for (expected, rows.items) |want, row| {
-        switch (row) {
-            .dir => |dir| {
-                try std.testing.expect(want.dir);
-                try std.testing.expectEqual(want.depth, dir.depth);
-                try std.testing.expectEqualStrings(want.name, dir.name);
-            },
-            .file => |file| {
-                try std.testing.expect(!want.dir);
-                try std.testing.expectEqual(want.depth, file.depth);
-                try std.testing.expectEqualStrings(want.name, std.fs.path.basename(entries[file.entry].rel_path));
-            },
-        }
+    try std.testing.expectEqual(@as(usize, 10), rows.items.len);
+    try expectFile(rows.items[0], 0, "AGENTS.md", &entries);
+    try expectDir(rows.items[1], 0, "a", true);
+    try expectFile(rows.items[2], 1, "AGENTS.md", &entries);
+    try expectDir(rows.items[3], 1, "b", true);
+    try expectFile(rows.items[4], 2, "CLAUDE.md", &entries);
+    try expectDir(rows.items[5], 1, "skills", true);
+    try expectDir(rows.items[6], 2, "x", true);
+    try expectFile(rows.items[7], 3, "SKILL.md", &entries);
+    try expectDir(rows.items[8], 0, "c", true);
+    try expectFile(rows.items[9], 1, "SKILL.md", &entries);
+}
+
+fn expectDir(row: Row, depth: usize, name: []const u8, expanded: bool) !void {
+    switch (row) {
+        .dir => |dir| {
+            try std.testing.expectEqual(depth, dir.depth);
+            try std.testing.expectEqualStrings(name, dir.name);
+            try std.testing.expectEqual(expanded, dir.expanded);
+        },
+        .file => return error.ExpectedDirectory,
+    }
+}
+
+fn expectFile(row: Row, depth: usize, name: []const u8, entries: []const scan.Entry) !void {
+    switch (row) {
+        .file => |file| {
+            try std.testing.expectEqual(depth, file.depth);
+            try std.testing.expectEqualStrings(name, entries[file.entry].name);
+        },
+        .dir => return error.ExpectedFile,
     }
 }
 
 fn fakeEntry(rel_path: []const u8) scan.Entry {
     return .{
-        // The test never writes through `path`; it only satisfies the owned-slice field.
+        // The tests never write through `path`; it only satisfies the owned-slice field.
         .path = @constCast(rel_path),
         .rel_path = rel_path,
         .name = std.fs.path.basename(rel_path),
