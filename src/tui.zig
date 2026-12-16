@@ -22,7 +22,7 @@ const max_render_width = 1024;
 const enter_sequence = "\x1b[?1049h\x1b[?25l\x1b[H";
 const leave_sequence = "\x1b[?25h\x1b[?1049l";
 
-const Style = enum { plain, bold, dim, inverse };
+const Style = enum { plain, bold, dim, selected };
 
 const Action = enum { none, quit, up, down, page_up, page_down, home, end, edit, rescan };
 
@@ -271,19 +271,21 @@ fn render(
                 var indent_buffer: [512]u8 = undefined;
                 const indent = indentSpaces(&indent_buffer, file.depth);
                 const name = truncateToWidth(entry.name, width);
+                const is_selected = selected_row == row_index;
+                const marker = if (is_selected) "\u{25cf} " else "";
                 const text = if (group.count > 1)
                     try std.fmt.bufPrint(
                         &line_buffer,
-                        "{s}{s}  {s}  x{d}",
-                        .{ indent, name, hex[0..8], group.count },
+                        "{s}{s}{s}  {s}  x{d}",
+                        .{ indent, marker, name, hex[0..8], group.count },
                     )
                 else
                     try std.fmt.bufPrint(
                         &line_buffer,
-                        "{s}{s}  {s}",
-                        .{ indent, name, hex[0..8] },
+                        "{s}{s}{s}  {s}",
+                        .{ indent, marker, name, hex[0..8] },
                     );
-                const style: Style = if (selected_row == row_index) .inverse else .plain;
+                const style: Style = if (is_selected) .selected else .plain;
                 try writeLine(writer, &first, text, width, style);
             },
         }
@@ -322,10 +324,10 @@ fn writeLine(
         .plain => {},
         .bold => try writer.writeAll("\x1b[1m"),
         .dim => try writer.writeAll("\x1b[2m"),
-        .inverse => try writer.writeAll("\x1b[7m"),
+        .selected => try writer.writeAll("\x1b[41;97m"),
     }
     try writer.writeAll(shown);
-    if (style == .inverse) {
+    if (style == .selected) {
         var pad = width - displayWidth(shown);
         while (pad > 0) : (pad -= 1) try writer.writeByte(' ');
     }
