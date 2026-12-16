@@ -31,6 +31,13 @@ pub fn readAllAbsolute(gpa: Allocator, io: Io, absolute_path: []const u8, limit:
     };
 }
 
+/// Returns the BLAKE3 digest of the file at `absolute_path`.
+pub fn digestAbsolute(gpa: Allocator, io: Io, absolute_path: []const u8, limit: Io.Limit) !Digest {
+    const content = try readAllAbsolute(gpa, io, absolute_path, limit);
+    defer gpa.free(content);
+    return digest(content);
+}
+
 /// Replaces the file at `absolute_path` with `content`, atomically.
 ///
 /// The new contents are written to a temporary file in the same directory and
@@ -40,7 +47,16 @@ pub fn writeAllAbsolute(io: Io, absolute_path: []const u8, content: []const u8) 
     const name = std.fs.path.basename(absolute_path);
     var dir = try Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
-    var atomic = try dir.createFileAtomic(io, name, .{ .replace = true });
+    // Keep the destination's mode; a fresh temp file would otherwise reset it
+    // to 0o666 minus the umask.
+    const permissions: Io.File.Permissions = permissions: {
+        const stat = dir.statFile(io, name, .{}) catch break :permissions .default_file;
+        break :permissions stat.permissions;
+    };
+    var atomic = try dir.createFileAtomic(io, name, .{
+        .replace = true,
+        .permissions = permissions,
+    });
     defer atomic.deinit(io);
     try atomic.file.writeStreamingAll(io, content);
     try atomic.replace(io);

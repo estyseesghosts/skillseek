@@ -33,6 +33,14 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
+test {
+    _ = @import("files.zig");
+    _ = @import("scan.zig");
+    _ = @import("tree.zig");
+    _ = @import("editor.zig");
+    _ = @import("tui.zig");
+}
+
 fn run(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

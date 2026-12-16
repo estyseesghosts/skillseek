@@ -54,7 +54,9 @@ pub fn parse(gpa: Allocator, text: []const u8) ResolveError!Command {
         switch (c) {
             ' ', '\t' => {
                 if (in_word) {
-                    try argv.append(gpa, try word.toOwnedSlice(gpa));
+                    const owned = try word.toOwnedSlice(gpa);
+                    errdefer gpa.free(owned);
+                    try argv.append(gpa, owned);
                     in_word = false;
                 }
             },
@@ -75,7 +77,11 @@ pub fn parse(gpa: Allocator, text: []const u8) ResolveError!Command {
         }
     }
     if (quote != null) return error.InvalidQuoting;
-    if (in_word) try argv.append(gpa, try word.toOwnedSlice(gpa));
+    if (in_word) {
+        const owned = try word.toOwnedSlice(gpa);
+        errdefer gpa.free(owned);
+        try argv.append(gpa, owned);
+    }
     if (argv.items.len == 0) return error.EmptyCommand;
     return .{ .argv = try argv.toOwnedSlice(gpa) };
 }
@@ -85,7 +91,9 @@ pub const Outcome = struct {
     changed: bool = false,
     /// Copies written, not counting the edited file.
     synced: usize = 0,
-    /// Copies that could not be written.
+    /// Copies skipped because they no longer matched the pre-edit hash.
+    diverged: usize = 0,
+    /// Copies that could not be read or written.
     failed: usize = 0,
 };
 
@@ -102,9 +110,12 @@ pub fn editEntry(
     argv_prefix: []const []const u8,
 ) !Outcome {
     const entry = &collection.entries.items[entry_index];
-    const old_digest = entry.digest;
     const name = entry.name;
     const path = entry.path;
+    // Hash the file now instead of trusting the last scan: it may have changed
+    // on disk since, and the pre-edit hash decides which copies are synced.
+    const old_digest = files.digestAbsolute(gpa, io, path, .limited(files.max_file_bytes)) catch
+        entry.digest;
 
     const argv = try gpa.alloc([]const u8, argv_prefix.len + 1);
     defer gpa.free(argv);
@@ -134,6 +145,22 @@ pub fn editEntry(
         if (other == entry) continue;
         if (!std.mem.eql(u8, other.name, name)) continue;
         if (!std.mem.eql(u8, &other.digest, &old_digest)) continue;
+        // The cached hash may be stale; never overwrite a copy that changed
+        // on disk while the editor was open.
+        const current_digest = files.digestAbsolute(
+            gpa,
+            io,
+            other.path,
+            .limited(files.max_file_bytes),
+        ) catch {
+            outcome.failed += 1;
+            continue;
+        };
+        if (!std.mem.eql(u8, &current_digest, &old_digest)) {
+            other.digest = current_digest;
+            outcome.diverged += 1;
+            continue;
+        }
         files.writeAllAbsolute(io, other.path, content) catch {
             outcome.failed += 1;
             continue;
@@ -170,6 +197,17 @@ test "parse keeps quoted arguments together" {
     try std.testing.expectEqualStrings("--user-data-dir", command.argv[2]);
     try std.testing.expectEqualStrings("/tmp/a b", command.argv[3]);
     try std.testing.expectEqualStrings("two words", command.argv[4]);
+}
+
+test "parse frees everything on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkParse, .{
+        "code --wait --user-data-dir '/tmp/a b'",
+    });
+}
+
+fn checkParse(gpa: Allocator, text: []const u8) !void {
+    var command = try parse(gpa, text);
+    command.deinit(gpa);
 }
 
 test "parse rejects an unterminated quote" {

@@ -49,25 +49,39 @@ pub const Collection = struct {
     /// Recomputes `groups` and every entry's `group` index from the current
     /// digests. Group names and digests borrow from `entries`.
     pub fn rebuildGroups(self: *Collection, gpa: Allocator) Allocator.Error!void {
-        self.groups.clearRetainingCapacity();
+        // Build into temporaries and publish only on success, so an allocation
+        // failure cannot leave entries pointing at a half-built group list.
+        var fresh: std.ArrayList(Group) = .empty;
+        errdefer fresh.deinit(gpa);
+        const assignment = try gpa.alloc(usize, self.entries.items.len);
+        errdefer gpa.free(assignment);
         var map: std.HashMapUnmanaged(GroupKey, usize, GroupContext, std.hash_map.default_max_load_percentage) =
             .empty;
         defer map.deinit(gpa);
-        for (self.entries.items) |*entry| {
+
+        for (self.entries.items, 0..) |entry, index| {
             const key: GroupKey = .{ .name = entry.name, .digest = entry.digest };
             const result = try map.getOrPut(gpa, key);
             if (!result.found_existing) {
-                result.value_ptr.* = self.groups.items.len;
-                try self.groups.append(gpa, .{
+                result.value_ptr.* = fresh.items.len;
+                try fresh.append(gpa, .{
                     .name = entry.name,
                     .digest = entry.digest,
                     .count = 0,
                 });
             }
             const group_index = result.value_ptr.*;
-            self.groups.items[group_index].count += 1;
-            entry.group = group_index;
+            fresh.items[group_index].count += 1;
+            assignment[index] = group_index;
         }
+
+        // Nothing below can fail.
+        var old = self.groups;
+        self.groups = fresh;
+        fresh = .empty;
+        old.deinit(gpa);
+        for (self.entries.items, assignment) |*entry, group_index| entry.group = group_index;
+        gpa.free(assignment);
     }
 };
 
@@ -179,9 +193,6 @@ const Walker = struct {
 
         while (self.stack.items.len > 0) {
             const top = &self.stack.items[self.stack.items.len - 1];
-            // The iterator's read buffer points at its own inline storage,
-            // which a move of the stack item would invalidate.
-            top.iter.reader.buffer = &top.iter.reader_buffer;
             const dir = top.dir;
             const dir_path = top.path;
             const maybe_entry = top.iter.next(self.io) catch {
@@ -208,13 +219,12 @@ const Walker = struct {
                     // `push` releases both on failure, so the caller must not
                     // also free the path on an error return.
                     const child_path = try std.fs.path.join(self.gpa, &.{ dir_path, entry.name });
-                    const child_dir = dir.openDir(self.io, entry.name, .{ .iterate = true }) catch |err| switch (err) {
-                        error.AccessDenied, error.PermissionDenied => {
-                            self.gpa.free(child_path);
-                            self.skipped += 1;
-                            continue;
-                        },
-                        else => return err,
+                    // One unreadable or vanished directory must not abort a
+                    // scan of the whole tree; count it and keep going.
+                    const child_dir = dir.openDir(self.io, entry.name, .{ .iterate = true }) catch {
+                        self.gpa.free(child_path);
+                        self.skipped += 1;
+                        continue;
                     };
                     try self.push(child_dir, child_path);
                 },
@@ -279,6 +289,9 @@ test "scan finds targets and skips repository metadata" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
+    for ([_][]const u8{ "project", "other", "skills/writing", "skills/empty", "stray", ".git" }) |sub_path| {
+        try tmp.dir.createDirPath(io, sub_path);
+    }
     try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "root agents" });
     try tmp.dir.writeFile(io, .{ .sub_path = "CLAUDE.md", .data = "root agents" });
     try tmp.dir.writeFile(io, .{ .sub_path = "project/AGENTS.md", .data = "same" });
@@ -300,12 +313,62 @@ test "scan finds targets and skips repository metadata" {
     }
 }
 
+test "rebuildGroups is failure-atomic" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |sub_path| try tmp.dir.createDirPath(io, sub_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "same" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "same" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c/AGENTS.md", .data = "other" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var collection = try scan(gpa, io, root);
+    defer collection.deinit(gpa);
+
+    const expected_groups = try gpa.dupe(Group, collection.groups.items);
+    defer gpa.free(expected_groups);
+    const expected_assignment = try gpa.alloc(usize, collection.entries.items.len);
+    defer gpa.free(expected_assignment);
+    for (collection.entries.items, 0..) |entry, i| expected_assignment[i] = entry.group;
+
+    try std.testing.checkAllAllocationFailures(gpa, checkRebuild, .{
+        &collection,
+        expected_groups,
+        expected_assignment,
+    });
+}
+
+fn checkRebuild(
+    gpa: Allocator,
+    collection: *Collection,
+    expected_groups: []const Group,
+    expected_assignment: []const usize,
+) !void {
+    const result = collection.rebuildGroups(gpa);
+    // The published state must be complete whether the rebuild succeeded or
+    // ran out of memory.
+    try std.testing.expectEqual(expected_groups.len, collection.groups.items.len);
+    for (collection.groups.items, expected_groups) |got, want| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqual(want.count, got.count);
+    }
+    for (collection.entries.items, 0..) |entry, i| {
+        try std.testing.expectEqual(expected_assignment[i], entry.group);
+    }
+    // Let the allocation-failure harness see that the injected OOM is handled.
+    try result;
+}
+
 test "scan groups identical files by name and digest" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
+    for ([_][]const u8{ "a", "b", "c", "d" }) |sub_path| try tmp.dir.createDirPath(io, sub_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "same" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "same" });
     try tmp.dir.writeFile(io, .{ .sub_path = "c/CLAUDE.md", .data = "same" });

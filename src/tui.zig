@@ -73,7 +73,8 @@ pub fn run(
     var status: std.ArrayList(u8) = .empty;
     defer status.deinit(gpa);
 
-    var terminal = try Terminal.enter(io);
+    const original_termios = try std.posix.tcgetattr(std.posix.STDIN_FILENO);
+    var terminal = try Terminal.enter(io, original_termios);
     defer terminal.leave(io);
 
     while (true) {
@@ -114,7 +115,7 @@ pub fn run(
                     entry_index,
                     editor_command.argv,
                 );
-                terminal = try Terminal.enter(io);
+                terminal = try Terminal.enter(io, original_termios);
                 if (result) |outcome| {
                     try reportEdit(gpa, &status, outcome);
                 } else |err| {
@@ -151,17 +152,13 @@ fn reportEdit(gpa: Allocator, status: *std.ArrayList(u8), outcome: editor_mod.Ou
         try setStatus(gpa, status, "editor exited with an error; edit not propagated", .{});
     } else if (!outcome.changed) {
         try setStatus(gpa, status, "no changes", .{});
-    } else if (outcome.synced == 0 and outcome.failed == 0) {
+    } else if (outcome.synced == 0 and outcome.diverged == 0 and outcome.failed == 0) {
         try setStatus(gpa, status, "edited; no identical copies to update", .{});
-    } else if (outcome.failed == 0) {
-        try setStatus(gpa, status, "edited; updated {d} identical copies", .{outcome.synced});
     } else {
-        try setStatus(
-            gpa,
-            status,
-            "edited; updated {d} copies, {d} failed",
-            .{ outcome.synced, outcome.failed },
-        );
+        status.clearRetainingCapacity();
+        try status.print(gpa, "edited; {d} copies updated", .{outcome.synced});
+        if (outcome.diverged > 0) try status.print(gpa, ", {d} changed on disk", .{outcome.diverged});
+        if (outcome.failed > 0) try status.print(gpa, ", {d} failed", .{outcome.failed});
     }
 }
 
@@ -220,6 +217,7 @@ fn render(
     var buffer: [8192]u8 = undefined;
     var file_writer: Io.File.Writer = .init(.stdout(), io, &buffer);
     const writer = &file_writer.interface;
+    try writer.writeAll("\x1b[H");
     var first = true;
 
     var line_buffer: [4096]u8 = undefined;
@@ -335,26 +333,95 @@ fn writeLine(
     try writer.writeAll("\x1b[K");
 }
 
+/// Terminal columns `text` occupies, approximated: wide East Asian and
+/// emoji codepoints count two, combining marks and zero-width codepoints count
+/// zero.
 fn displayWidth(text: []const u8) usize {
-    var count: usize = 0;
+    var total: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
-        i += std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        count += 1;
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        if (i + len > text.len) {
+            total += 1;
+            break;
+        }
+        const codepoint = std.unicode.utf8Decode(text[i..][0..len]) catch {
+            total += 1;
+            i += 1;
+            continue;
+        };
+        total += codepointWidth(codepoint);
+        i += len;
     }
-    return count;
+    return total;
 }
 
+/// Returns the longest prefix of `text` that fits in `width` columns.
 fn truncateToWidth(text: []const u8, width: usize) []const u8 {
-    var count: usize = 0;
+    var used: usize = 0;
     var i: usize = 0;
-    while (i < text.len and count < width) {
+    while (i < text.len) {
         const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
         if (i + len > text.len) break;
+        const codepoint = std.unicode.utf8Decode(text[i..][0..len]) catch {
+            if (used + 1 > width) break;
+            used += 1;
+            i += 1;
+            continue;
+        };
+        const w = codepointWidth(codepoint);
+        if (used + w > width) break;
+        used += w;
         i += len;
-        count += 1;
     }
     return text[0..i];
+}
+
+/// Approximate column width of a codepoint: zero for combining marks and other
+/// zero-width codepoints, two for the common wide East Asian and emoji ranges,
+/// one otherwise.
+fn codepointWidth(codepoint: u21) usize {
+    const zero_width = [_][2]u21{
+        .{ 0x0300, 0x036f }, // combining diacritics
+        .{ 0x0483, 0x0489 }, // Cyrillic combining marks
+        .{ 0x0591, 0x05bd }, // Hebrew marks
+        .{ 0x0610, 0x061a }, // Arabic marks
+        .{ 0x064b, 0x065f }, // Arabic marks
+        .{ 0x0e31, 0x0e3a }, // Thai marks
+        .{ 0x1ab0, 0x1aff }, // combining marks extended
+        .{ 0x1dc0, 0x1dff }, // combining marks supplement
+        .{ 0x200b, 0x200f }, // zero-width space, joiners, direction marks
+        .{ 0x20d0, 0x20ff }, // combining marks for symbols
+        .{ 0xfe00, 0xfe0f }, // variation selectors
+        .{ 0xfe20, 0xfe2f }, // combining half marks
+        .{ 0xfeff, 0xfeff }, // zero-width no-break space
+    };
+    for (zero_width) |range| {
+        if (codepoint >= range[0] and codepoint <= range[1]) return 0;
+    }
+    const wide = [_][2]u21{
+        .{ 0x1100, 0x115f }, // Hangul jamo
+        .{ 0x2e80, 0x303e }, // CJK radicals and punctuation
+        .{ 0x3041, 0x33ff }, // kana and CJK compatibility
+        .{ 0x3400, 0x4dbf }, // CJK extension A
+        .{ 0x4e00, 0x9fff }, // CJK unified ideographs
+        .{ 0xa000, 0xa4cf }, // Yi
+        .{ 0xac00, 0xd7a3 }, // Hangul syllables
+        .{ 0xf900, 0xfaff }, // CJK compatibility ideographs
+        .{ 0xfe10, 0xfe19 }, // vertical forms
+        .{ 0xfe30, 0xfe6f }, // CJK compatibility forms
+        .{ 0xff00, 0xff60 }, // fullwidth forms
+        .{ 0xffe0, 0xffe6 }, // fullwidth signs
+        .{ 0x1f300, 0x1f64f }, // emoji
+        .{ 0x1f680, 0x1f6ff }, // transport emoji
+        .{ 0x1f900, 0x1f9ff }, // supplemental emoji
+        .{ 0x20000, 0x2fffd }, // CJK extension B and beyond
+        .{ 0x30000, 0x3fffd }, // CJK extension G and beyond
+    };
+    for (wide) |range| {
+        if (codepoint >= range[0] and codepoint <= range[1]) return 2;
+    }
+    return 1;
 }
 
 fn windowSize() !std.posix.winsize {
@@ -411,7 +478,9 @@ fn readEscape(fd: std.posix.fd_t) !Key {
         if (try std.posix.read(fd, &byte) == 0) return .unknown;
         switch (byte[0]) {
             '0'...'9' => {
-                parameter = parameter * 10 + (byte[0] - '0');
+                // Saturate: only the small values mapped below matter, and a
+                // malformed sequence must not overflow.
+                parameter = parameter *| 10 +| (byte[0] - '0');
                 have_parameter = true;
             },
             ';' => {},
@@ -438,9 +507,10 @@ const Terminal = struct {
     original: std.posix.termios,
     active: bool = false,
 
-    fn enter(io: Io) !Terminal {
+    /// Puts the terminal in raw mode and switches to the alternate screen.
+    /// `original` is the state `leave` restores, captured once at startup.
+    fn enter(io: Io, original: std.posix.termios) !Terminal {
         const fd = std.posix.STDIN_FILENO;
-        const original = try std.posix.tcgetattr(fd);
         var raw = original;
         raw.iflag.IXON = false;
         raw.iflag.ICRNL = false;
@@ -474,6 +544,13 @@ test "truncateToWidth stops at a codepoint boundary" {
     try std.testing.expectEqualStrings("ab", truncateToWidth("abcdef", 2));
     try std.testing.expectEqualStrings("hé", truncateToWidth("héllo", 2));
     try std.testing.expectEqualStrings("h", truncateToWidth("héllo", 1));
+}
+
+test "displayWidth counts wide and combining characters" {
+    try std.testing.expectEqual(@as(usize, 5), displayWidth("héllo"));
+    try std.testing.expectEqual(@as(usize, 1), displayWidth("e\u{301}"));
+    try std.testing.expectEqual(@as(usize, 4), displayWidth("日本"));
+    try std.testing.expectEqualStrings("日本", truncateToWidth("日本語", 5));
 }
 
 test "actionOf maps movement keys" {
