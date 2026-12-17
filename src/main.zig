@@ -2,6 +2,7 @@
 //! copies together.
 
 const std = @import("std");
+const cli = @import("cli.zig");
 const scan = @import("scan.zig");
 const tui = @import("tui.zig");
 
@@ -35,6 +36,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    _ = @import("cli.zig");
     _ = @import("files.zig");
     _ = @import("scan.zig");
     _ = @import("tree.zig");
@@ -45,6 +47,13 @@ test {
 fn run(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    if (args.len >= 2) {
+        if (cli.commandFor(args[1])) |command| {
+            const code = try cli.run(init.gpa, init.io, command, args[2..]);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
+    }
     if (args.len > 2) {
         std.debug.print("{s}", .{usage});
         return error.TooManyArguments;
