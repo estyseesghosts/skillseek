@@ -1,0 +1,151 @@
+## Assistant
+
+**skillseek** is a Zig 0.17.1 terminal app that manages agent instruction files scattered across your disk.
+
+What it does:
+
+- **Scans** a root directory (default `.`) for `AGENTS.md`, `CLAUDE.md`, and `SKILL.md` files that sit exactly at `skills/<name>/SKILL.md`. It prunes VCS metadata dirs (`.git`, `.jj`, `.hg`, `.svn`), doesn't follow symlinks, and counts unreadable dirs instead of aborting.
+- **Displays** matches as a collapsible directory tree in a TUI (`j/k` or arrows to move, `Enter` to open/fold, `h/l` fold, `g/G` jump, `r` rescan, `q` quit).
+- **Groups** files by basename plus content hash. Identical copies show once with a count (`x3`), and editing one row writes the saved contents to every member of the group, atomically.
+
+Layout:
+
+- `src/main.zig` — entry point, arg parsing, usage text.
+- `src/scan.zig` — directory walk, hashing, grouping (`Collection`, `Entry`, `Group`).
+- `src/tree.zig` — path-sorted entries into a collapsible tree.
+- `src/files.zig` — file/digest helpers.
+- `src/editor.zig` — launches `$VISUAL`/`$EDITOR` (shell-split, so `code --wait` works) and decides what to propagate on exit.
+- `src/tui.zig` — the terminal picker.
+
+Build with `zig build -Doptimize=ReleaseFast` (binary at `zig-out/bin/skillseek`); `zig build test` and `zig build fmt` cover tests and formatting, with a combined `zig build check`. No dependencies. The repo uses Jujutsu (`.jj`) alongside `.git`.
+
+
+_Turn ended._
+
+_Model switched._
+
+## User
+
+now, lets say i want to add a cli to this program, so my agents can use it non-interactively to keep track of my skills across my whole machine. don't cut changes yet, just help me plan out how i could do that. 
+
+## Assistant
+
+- tool `execute`: succeeded
+
+_Skill: zig-style_
+
+## Assistant
+
+Good news: the core is already CLI-shaped. `scan.Collection` gives you files, digests, and groups with no terminal attached, and the TUI is just a consumer. So this is mostly one new module plus a dispatcher, not a rework. Here's how I'd plan it.
+
+## Commands
+
+```
+skillseek list [roots...] [--json]     # every match, one line each
+skillseek groups [roots...] [--json]  # groups: name, count, members, drift
+skillseek status [roots...]            # same-name copies that disagree; exit 2 on drift
+skillseek sync <path> [--dry-run]     # propagate one file to its identical twins
+skillseek [root]                       # unchanged: opens the TUI
+```
+
+- `list` is the inventory: agents run it, parse it, know where every `AGENTS.md`, `CLAUDE.md`, and `skills/*/SKILL.md` lives.
+- `status` is the "keep track" part. Groups are name+hash, so drift is visible as one name spanning several groups. Print those, exit nonzero, and an agent can poll it and alert you.
+- `sync` is the non-interactive counterpart of the edit flow: take one file, push its contents into every same-name, same-digest sibling. Same safety rule the editor uses — a copy that changed on disk since the last scan is skipped, not clobbered.
+- Bare `skillseek` keeps opening the TUI, so nothing you use today breaks.
+
+## Output
+
+Data on stdout, diagnostics on stderr, always. Human-readable by default, `--json` for agents:
+
+```json
+{
+  "roots": ["/home/terezi"],
+  "skipped": 0,
+  "files": [
+    {"path": "/home/terezi/workdir/AGENTS.md", "name": "AGENTS.md",
+     "digest": "b3f0c1…", "group": 0}
+  ],
+  "groups": [
+    {"name": "AGENTS.md", "digest": "b3f0c1…", "count": 3}
+  ]
+}
+```
+
+The hex digest is the point — an agent can diff two runs and see exactly what changed.
+
+## Code plan
+
+1. **`src/cli.zig` (new).** Subcommand dispatch, a ~30-line flag parser (no std equivalent, no dependencies), output formatting. `std.json.Stringify` for JSON, `std.fmt.bytesToHex` for digests.
+2. **`src/main.zig`.** If the first arg is a known subcommand, hand off to `cli.zig`; otherwise the existing TUI path. Cost: a directory literally named `list` needs `./list`. Fine.
+3. **`src/scan.zig`.** Multiple roots instead of one: scan each, merge entries, group across all of them. That's the whole-machine story — `skillseek list ~/workdir ~/code ~/config` skips the noise instead of crawling `/`. Also extend `shouldPrune` (`.cache`, `node_modules`, `target`…) or it'll spend minutes in junk.
+4. **`src/editor.zig`.** Only if `sync` is in scope: extract the propagation loop from `editEntry` into a shared function both paths call. Small, careful refactor; it's the safety-critical code.
+5. **`tui.zig`, `tree.zig`.** Untouched.
+6. **Tests + README.** JSON stability tests, drift detection tests, dispatch tests, README section per command. `zig build check` stays the gate.
+
+## What I'd leave out for now
+
+A config file with default roots, a cache/daemon, and change watching. `list --json` run ad hoc covers the tracking use case, and it's one shell loop away from "alert me on drift."
+
+## Decisions I need from you
+
+1. **Scope:** read-only first, or `sync` in the same pass? `sync` is the only one that writes and the only refactor.
+2. Bare `skillseek` keeps the TUI — my recommendation, say so if you'd rather it print help.
+3. Human default + `--json` flag — or JSON-only, if only agents will touch it?
+4. Multiple roots in v1 — I'd say yes, it's the whole-machine answer. Single root if you'd rather scan `$HOME` or `/` wholesale.
+
+- tool `execute`: succeeded
+
+_Unsupported message type_
+
+## Assistant
+
+- tool `execute`: succeeded
+
+_Unsupported message type_
+
+_Unsupported message type_
+
+## Assistant
+
+Scope's locked: read-only commands plus `sync`, including the editor refactor. Here's the final plan, now that I've read all of `tui.zig`, `editor.zig`, and the full style guide. Nothing gets touched yet.
+
+## Build order
+
+Five steps, each one committed separately and each one leaving `zig build check` green.
+
+**1. Multi-root scanning (`scan.zig`).**
+`Collection.root: []u8` becomes `roots: std.ArrayList([]u8)`. A new `scanAll(gpa, io, roots)` scans each root, concatenates entries, sorts by path, drops adjacent duplicates (so `~` and `~/workdir` don't double-count one file), then calls `rebuildGroups`. Groups then span roots, which is the whole point: identical `AGENTS.md` in `~/workdir` and `~/code` is one group.
+
+The ripple is small because `tree.zig` and the TUI only ever see a single root. The TUI prints `roots.items[0]` in its header and rescans that one root; `rel_path` stays computed per-root inside `Walker`, which already takes its root as a field. The CLI never builds a tree, so `tree.zig` is untouched.
+
+Also extend `shouldPrune` with `.cache`, `node_modules`, `target`, `.zig-cache`, `.venv`, `__pycache__`, `.cargo`, `.rustup`. Scanning `$HOME` without that list means minutes in `node_modules`. If you'd prune differently, say so; it's one array.
+
+**2. Extract propagation (`editor.zig`).**
+The sync loop inside `editEntry` — re-hash each sibling on disk, skip diverged copies, atomic write, count `synced`/`diverged`/`failed` — moves into a `pub fn applyEdit(...) Outcome!` taking the edited entry, its pre-edit digest, new content, and new digest. `editEntry` calls it after the editor exits; the CLI's `sync` calls it directly. Same safety rule everywhere: a copy that changed on disk since the last scan is never clobbered.
+
+**3. Read-only CLI (`cli.zig`, new; `main.zig`).**
+Dispatch in `main.zig`: first arg `list`/`groups`/`status`/`sync` goes to `cli.zig`; anything else is a root and opens the TUI, exactly like today. A ~40-line flag parser, no dependencies.
+
+- `skillseek list [roots...]` — one absolute path per line, with `--json`.
+- `skillseek groups [roots...]` — one group per block: name, digest, count, then members.
+- `skillseek status [roots...]` — names that span more than one group, i.e. drift. Exit 0 clean, 2 on drift. Agents poll this.
+
+JSON via `std.json.Stringify`, digests via `std.fmt.bytesToHex`. Data on stdout, diagnostics on stderr.
+
+**4. `skillseek sync <path> [roots...]`.**
+Resolve the path, scan, find the entry, hash the file fresh from disk, then `applyEdit` to every same-name sibling that still matches. `--dry-run` prints what would change and writes nothing. Exit 0 if every copy synced or there was nothing to do, 1 if any copy failed, diverged, or the path isn't a known target.
+
+**5. README and usage text.**
+One section per command, exit codes, flag list, agent examples.
+
+## Tests
+
+Each step brings its own: `scanAll` dedupe and cross-root grouping, drift detection, `applyEdit` via the sync path (synced/diverged/failed, dry-run writes nothing), golden-string JSON output, dispatch, and `checkAllAllocationFailures` on the new fallible functions per the style guide.
+
+## Assumptions I'm running with
+
+- Bare `skillseek` keeps opening the TUI; a directory literally named `list` needs `./list`.
+- `sync` works only on files the scanner finds; it's not a general copy tool.
+- The prune list above; the 64 MiB per-file cap carries over, oversize files count as skipped.
+
+That's the whole plan. Say the word and I'll start cutting step 1.
