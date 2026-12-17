@@ -110,7 +110,6 @@ pub fn editEntry(
     argv_prefix: []const []const u8,
 ) !Outcome {
     const entry = &collection.entries.items[entry_index];
-    const name = entry.name;
     const path = entry.path;
     // Hash the file now instead of trusting the last scan: it may have changed
     // on disk since, and the pre-edit hash decides which copies are synced.
@@ -140,13 +139,36 @@ pub fn editEntry(
         return .{ .editor_ok = true };
     }
 
+    return applyEdit(gpa, io, collection, entry_index, old_digest, content, new_digest);
+}
+
+/// Writes `content` to every entry other than `entry_index` that shares its
+/// name and still holds `old_digest` on disk, then republishes the edited
+/// entry as `new_digest` and rebuilds the groups.
+///
+/// This is the propagation half of an edit, shared by the editor flow and the
+/// CLI's `sync`. A copy that changed on disk since the last scan is counted
+/// in `diverged` and never clobbered; a copy that cannot be read or written
+/// is counted in `failed`. Every digest written to `collection` matches the
+/// disk, even when a copy fails.
+pub fn applyEdit(
+    gpa: Allocator,
+    io: Io,
+    collection: *scan.Collection,
+    entry_index: usize,
+    old_digest: files.Digest,
+    content: []const u8,
+    new_digest: files.Digest,
+) Allocator.Error!Outcome {
     var outcome: Outcome = .{ .editor_ok = true, .changed = true };
+    const entry = &collection.entries.items[entry_index];
+    const name = entry.name;
     for (collection.entries.items) |*other| {
         if (other == entry) continue;
         if (!std.mem.eql(u8, other.name, name)) continue;
         if (!std.mem.eql(u8, &other.digest, &old_digest)) continue;
         // The cached hash may be stale; never overwrite a copy that changed
-        // on disk while the editor was open.
+        // on disk since the last scan.
         const current_digest = files.digestAbsolute(
             gpa,
             io,
@@ -218,4 +240,136 @@ test "parse rejects an unterminated quote" {
 test "parse rejects an empty command" {
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.EmptyCommand, parse(gpa, "   "));
+}
+
+/// Finds the entry whose path ends with `suffix`. Test helper: every caller
+/// passes a suffix that matches exactly one entry.
+fn entryIndexOf(collection: *const scan.Collection, suffix: []const u8) usize {
+    for (collection.entries.items, 0..) |entry, index| {
+        if (std.mem.endsWith(u8, entry.path, suffix)) return index;
+    }
+    unreachable; // callers pass a suffix that always matches
+}
+
+test "applyEdit writes the new content to every matching copy" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |sub_path| try tmp.dir.createDirPath(io, sub_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c/AGENTS.md", .data = "old" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var collection = try scan.scan(gpa, io, root);
+    defer collection.deinit(gpa);
+
+    // The edited file already holds the new content: the editor wrote it, and
+    // in the sync flow the file is the source.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "new" });
+
+    const new_digest = files.digest("new");
+    const outcome = try applyEdit(
+        gpa,
+        io,
+        &collection,
+        entryIndexOf(&collection, "a/AGENTS.md"),
+        files.digest("old"),
+        "new",
+        new_digest,
+    );
+
+    try std.testing.expect(outcome.editor_ok);
+    try std.testing.expect(outcome.changed);
+    try std.testing.expectEqual(@as(usize, 2), outcome.synced);
+    try std.testing.expectEqual(@as(usize, 0), outcome.diverged);
+    try std.testing.expectEqual(@as(usize, 0), outcome.failed);
+    for ([_][]const u8{ "a/AGENTS.md", "b/AGENTS.md", "c/AGENTS.md" }) |sub_path| {
+        const content = try tmp.dir.readFileAlloc(io, sub_path, gpa, .limited(1024));
+        defer gpa.free(content);
+        try std.testing.expectEqualStrings("new", content);
+    }
+    try std.testing.expectEqual(@as(usize, 1), collection.groups.items.len);
+    try std.testing.expectEqual(@as(usize, 3), collection.groups.items[0].count);
+    for (collection.entries.items) |entry| {
+        try std.testing.expectEqual(new_digest, entry.digest);
+    }
+}
+
+test "applyEdit skips a copy that changed on disk" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |sub_path| try tmp.dir.createDirPath(io, sub_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c/AGENTS.md", .data = "old" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var collection = try scan.scan(gpa, io, root);
+    defer collection.deinit(gpa);
+
+    // Diverge b after the scan; it must be skipped, never clobbered.
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "drift" });
+
+    const outcome = try applyEdit(
+        gpa,
+        io,
+        &collection,
+        entryIndexOf(&collection, "a/AGENTS.md"),
+        files.digest("old"),
+        "new",
+        files.digest("new"),
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), outcome.synced);
+    try std.testing.expectEqual(@as(usize, 1), outcome.diverged);
+    try std.testing.expectEqual(@as(usize, 0), outcome.failed);
+    const b = try tmp.dir.readFileAlloc(io, "b/AGENTS.md", gpa, .limited(1024));
+    defer gpa.free(b);
+    try std.testing.expectEqualStrings("drift", b);
+    const c = try tmp.dir.readFileAlloc(io, "c/AGENTS.md", gpa, .limited(1024));
+    defer gpa.free(c);
+    try std.testing.expectEqualStrings("new", c);
+    // The edit spans a and c; the drifted b stands alone.
+    try std.testing.expectEqual(@as(usize, 2), collection.groups.items.len);
+}
+
+test "applyEdit counts a vanished copy as failed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |sub_path| try tmp.dir.createDirPath(io, sub_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c/AGENTS.md", .data = "old" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var collection = try scan.scan(gpa, io, root);
+    defer collection.deinit(gpa);
+
+    try tmp.dir.deleteFile(io, "c/AGENTS.md");
+
+    const outcome = try applyEdit(
+        gpa,
+        io,
+        &collection,
+        entryIndexOf(&collection, "a/AGENTS.md"),
+        files.digest("old"),
+        "new",
+        files.digest("new"),
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), outcome.synced);
+    try std.testing.expectEqual(@as(usize, 0), outcome.diverged);
+    try std.testing.expectEqual(@as(usize, 1), outcome.failed);
+    const b = try tmp.dir.readFileAlloc(io, "b/AGENTS.md", gpa, .limited(1024));
+    defer gpa.free(b);
+    try std.testing.expectEqualStrings("new", b);
 }
