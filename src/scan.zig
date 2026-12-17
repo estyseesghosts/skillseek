@@ -12,7 +12,7 @@ pub const Digest = files.Digest;
 pub const Entry = struct {
     /// Absolute path. Owned by the collection.
     path: []u8,
-    /// Path relative to the collection root. A slice of `path`.
+    /// Path relative to the root the entry was found under. A slice of `path`.
     rel_path: []const u8,
     /// Final path component. A slice of `path`.
     name: []const u8,
@@ -30,8 +30,8 @@ pub const Group = struct {
 
 /// The result of one scan.
 pub const Collection = struct {
-    /// Absolute, normalized root. Owned.
-    root: []u8,
+    /// Absolute, normalized roots, in the order given. Owned.
+    roots: std.ArrayList([]u8) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     groups: std.ArrayList(Group) = .empty,
     /// Directories and files the scan could not read.
@@ -42,7 +42,8 @@ pub const Collection = struct {
         for (self.entries.items) |entry| gpa.free(entry.path);
         self.entries.deinit(gpa);
         self.groups.deinit(gpa);
-        gpa.free(self.root);
+        for (self.roots.items) |root| gpa.free(root);
+        self.roots.deinit(gpa);
         self.* = undefined;
     }
 
@@ -103,25 +104,94 @@ const GroupContext = struct {
     }
 };
 
+/// Everything that can go wrong while scanning.
+pub const ScanError = Allocator.Error || Io.Dir.OpenError || std.process.CurrentPathAllocError;
+
 /// Walks `root` and returns every target file with its digest, sorted by path.
 ///
 /// `root` may be relative to the current directory. Repository metadata
 /// directories such as `.git` are pruned, symbolic links are not followed, and
-/// unreadable directories are skipped rather than failing the scan.
+/// unreadable directories are skipped rather than failing the scan. A root
+/// that cannot be opened at all is an error: it is the whole request.
 /// Caller owns the returned collection; release it with `Collection.deinit`.
-pub fn scan(gpa: Allocator, io: Io, root: []const u8) !Collection {
+pub fn scan(gpa: Allocator, io: Io, root: []const u8) ScanError!Collection {
     const absolute_root = try resolveRoot(gpa, io, root);
-    var collection: Collection = .{ .root = absolute_root };
+    var collection: Collection = .{};
     errdefer collection.deinit(gpa);
+    try adoptRoot(gpa, &collection, absolute_root);
 
     var walker: Walker = .{ .gpa = gpa, .io = io, .root = absolute_root };
     defer walker.deinit();
+    try walker.pushRoot();
     try walker.run(&collection);
     collection.skipped = walker.skipped;
 
     std.mem.sort(Entry, collection.entries.items, {}, entryLessThan);
     try collection.rebuildGroups(gpa);
     return collection;
+}
+
+/// Walks every root in `roots` into one collection.
+///
+/// Entries are sorted by path and duplicates dropped, so overlapping roots
+/// such as `~` and `~/workdir` count each file once. Groups span all roots:
+/// identical copies under different roots share one group. A root that cannot
+/// be opened is counted in `skipped` rather than failing the scan, unlike
+/// `scan`, where the one root is the whole request.
+/// Caller owns the returned collection; release it with `Collection.deinit`.
+pub fn scanAll(gpa: Allocator, io: Io, roots: []const []const u8) ScanError!Collection {
+    var collection: Collection = .{};
+    errdefer collection.deinit(gpa);
+    for (roots) |root| {
+        const absolute_root = try resolveRoot(gpa, io, root);
+        try adoptRoot(gpa, &collection, absolute_root);
+
+        var walker: Walker = .{ .gpa = gpa, .io = io, .root = absolute_root };
+        defer walker.deinit();
+        walker.pushRoot() catch |err| switch (err) {
+            // Allocation failure must propagate; anything else means the root
+            // could not be opened, which is a skip like any unreadable
+            // directory.
+            error.OutOfMemory => return err,
+            else => {
+                collection.skipped += 1;
+                continue;
+            },
+        };
+        try walker.run(&collection);
+        collection.skipped += walker.skipped;
+    }
+
+    std.mem.sort(Entry, collection.entries.items, {}, entryLessThan);
+    dedupeEntries(gpa, &collection.entries);
+    try collection.rebuildGroups(gpa);
+    return collection;
+}
+
+/// Appends `root` to `collection.roots`. The collection owns `root` once
+/// this returns; on failure `root` is freed here.
+fn adoptRoot(gpa: Allocator, collection: *Collection, root: []u8) Allocator.Error!void {
+    collection.roots.append(gpa, root) catch |err| {
+        gpa.free(root);
+        return err;
+    };
+}
+
+/// Drops entries whose absolute path equals the previous kept entry, freeing
+/// their paths. `entries` must be sorted by path. Duplicate paths happen when
+/// roots overlap, as with `~` and `~/workdir`.
+fn dedupeEntries(gpa: Allocator, entries: *std.ArrayList(Entry)) void {
+    if (entries.items.len == 0) return;
+    var kept: usize = 0;
+    for (entries.items[1..]) |entry| {
+        if (std.mem.eql(u8, entries.items[kept].path, entry.path)) {
+            gpa.free(entry.path);
+        } else {
+            kept += 1;
+            entries.items[kept] = entry;
+        }
+    }
+    entries.shrinkRetainingCapacity(kept + 1);
 }
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
@@ -151,9 +221,23 @@ fn isTarget(path: []const u8) bool {
     return false;
 }
 
-/// Directories whose contents never hold targets and can be huge.
+/// Repository metadata plus dependency and build caches: huge, and their
+/// contents never hold targets.
 fn shouldPrune(name: []const u8) bool {
-    const pruned = [_][]const u8{ ".git", ".jj", ".hg", ".svn" };
+    const pruned = [_][]const u8{
+        ".git",
+        ".jj",
+        ".hg",
+        ".svn",
+        ".cache",
+        ".zig-cache",
+        ".venv",
+        ".cargo",
+        ".rustup",
+        "node_modules",
+        "target",
+        "__pycache__",
+    };
     for (pruned) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
     }
@@ -165,6 +249,8 @@ const StackItem = struct {
     path: []u8,
     iter: Io.Dir.Iterator,
 };
+
+const PushRootError = Allocator.Error || Io.Dir.OpenError;
 
 /// An iterative depth-first walk with an explicit stack, so depth is bounded
 /// only by memory and the file descriptor limit.
@@ -183,14 +269,19 @@ const Walker = struct {
         self.stack.deinit(self.gpa);
     }
 
-    fn run(self: *Walker, collection: *Collection) !void {
+    /// Opens the root directory and pushes it onto the stack.
+    fn pushRoot(self: *Walker) PushRootError!void {
         const root_dir = try Io.Dir.openDirAbsolute(self.io, self.root, .{ .iterate = true });
         const root_path = self.gpa.dupe(u8, self.root) catch |err| {
             root_dir.close(self.io);
             return err;
         };
         try self.push(root_dir, root_path);
+    }
 
+    /// Walks everything below the root pushed by `pushRoot`; a no-op when
+    /// the stack is empty.
+    fn run(self: *Walker, collection: *Collection) Allocator.Error!void {
         while (self.stack.items.len > 0) {
             const top = &self.stack.items[self.stack.items.len - 1];
             const dir = top.dir;
@@ -387,4 +478,94 @@ test "scan groups identical files by name and digest" {
         if (std.mem.eql(u8, entry.name, "AGENTS.md") and group.count == 2) agents_copies += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), agents_copies);
+}
+
+test "scanAll groups identical files across roots" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "same" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "same" });
+
+    const a = try tmp.dir.realPathFileAlloc(io, "a", gpa);
+    defer gpa.free(a);
+    const b = try tmp.dir.realPathFileAlloc(io, "b", gpa);
+    defer gpa.free(b);
+
+    var collection = try scanAll(gpa, io, &.{ a, b });
+    defer collection.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 2), collection.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), collection.groups.items.len);
+    try std.testing.expectEqual(@as(usize, 2), collection.groups.items[0].count);
+    try std.testing.expectEqual(@as(usize, 2), collection.roots.items.len);
+}
+
+test "scanAll deduplicates files under overlapping roots" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outer/inner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/AGENTS.md", .data = "one" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/inner/CLAUDE.md", .data = "two" });
+
+    const outer = try tmp.dir.realPathFileAlloc(io, "outer", gpa);
+    defer gpa.free(outer);
+    const inner = try tmp.dir.realPathFileAlloc(io, "outer/inner", gpa);
+    defer gpa.free(inner);
+
+    var collection = try scanAll(gpa, io, &.{ outer, inner });
+    defer collection.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 2), collection.entries.items.len);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        collection.entries.items[0].path,
+        collection.entries.items[1].path,
+    ));
+}
+
+test "scanAll counts unopenable roots as skipped" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const missing = try std.fs.path.join(gpa, &.{ base, "missing" });
+    defer gpa.free(missing);
+
+    var collection = try scanAll(gpa, io, &.{missing});
+    defer collection.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 0), collection.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), collection.skipped);
+    try std.testing.expectEqual(@as(usize, 1), collection.roots.items.len);
+}
+
+test "scanAll is failure-atomic" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outer/inner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/AGENTS.md", .data = "one" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outer/inner/CLAUDE.md", .data = "two" });
+
+    const outer = try tmp.dir.realPathFileAlloc(io, "outer", gpa);
+    defer gpa.free(outer);
+    const inner = try tmp.dir.realPathFileAlloc(io, "outer/inner", gpa);
+    defer gpa.free(inner);
+
+    try std.testing.checkAllAllocationFailures(gpa, checkScanAll, .{ io, outer, inner });
+}
+
+fn checkScanAll(gpa: Allocator, io: Io, outer: []const u8, inner: []const u8) !void {
+    var collection = try scanAll(gpa, io, &.{ outer, inner });
+    defer collection.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), collection.entries.items.len);
 }

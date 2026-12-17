@@ -175,7 +175,9 @@ pub fn run(
                 }
             },
             .rescan => {
-                var fresh_collection = scan.scan(gpa, io, collection.root) catch |err| {
+                // The TUI always runs on a single root, so the first root
+                // is the whole tree.
+                var fresh_collection = scan.scan(gpa, io, collection.roots.items[0]) catch |err| {
                     try setStatus(gpa, &status, "rescan failed: {t}", .{err});
                     continue;
                 };
@@ -365,7 +367,7 @@ fn render(
     const header = try std.fmt.bufPrint(
         &line_buffer,
         "skillseek  {s}",
-        .{truncateToWidth(collection.root, width)},
+        .{truncateToWidth(collection.roots.items[0], width)},
     );
     try writeLine(writer, &first, header, width, .bold);
     const summary = try std.fmt.bufPrint(
