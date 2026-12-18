@@ -8,9 +8,19 @@ const tui = @import("tui.zig");
 
 const usage =
     \\Usage: skillseek [root]
+    \\       skillseek <command> [options] [roots...]
     \\
     \\Scans root (default: .) for AGENTS.md, CLAUDE.md and skills/*/SKILL.md files,
     \\then opens a terminal picker for editing identical copies together.
+    \\
+    \\Commands:
+    \\  list [--json] [roots...]       List matching files, one path per line
+    \\  groups [--json] [roots...]     List identical-copy groups
+    \\  status [roots...]              Report names with differing copies; exit 2 on drift
+    \\  sync <path> [--dry-run] [roots...]
+    \\                                 Propagate one file to its identical copies
+    \\
+    \\Roots default to .; a directory named like a command needs ./name.
     \\
     \\Keys: j/k or arrows move, enter opens a file or folds a directory,
     \\h/l fold, g/G jump, r rescans, q quits.
