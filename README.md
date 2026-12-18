@@ -1,5 +1,7 @@
 # skillseek
 
+![skillseek](skillseek.webp)
+
 skillseek finds the instruction and skill files scattered across a disk and
 lets you edit every identical copy of one file in a single editor session.
 
