@@ -160,6 +160,37 @@ pub fn applyEdit(
     content: []const u8,
     new_digest: files.Digest,
 ) Allocator.Error!Outcome {
+    return propagate(gpa, io, collection, entry_index, old_digest, content, new_digest, .apply);
+}
+
+/// Reports what `applyEdit` would do without writing any file or changing
+/// `collection`. Counts copies that would be synced, copies that diverged on
+/// disk, and copies that cannot be hashed; write failures only appear when
+/// applying.
+pub fn previewEdit(
+    gpa: Allocator,
+    io: Io,
+    collection: *scan.Collection,
+    entry_index: usize,
+    old_digest: files.Digest,
+    content: []const u8,
+    new_digest: files.Digest,
+) Allocator.Error!Outcome {
+    return propagate(gpa, io, collection, entry_index, old_digest, content, new_digest, .dry_run);
+}
+
+const ApplyMode = enum { apply, dry_run };
+
+fn propagate(
+    gpa: Allocator,
+    io: Io,
+    collection: *scan.Collection,
+    entry_index: usize,
+    old_digest: files.Digest,
+    content: []const u8,
+    new_digest: files.Digest,
+    mode: ApplyMode,
+) Allocator.Error!Outcome {
     var outcome: Outcome = .{ .editor_ok = true, .changed = true };
     const entry = &collection.entries.items[entry_index];
     const name = entry.name;
@@ -179,19 +210,29 @@ pub fn applyEdit(
             continue;
         };
         if (!std.mem.eql(u8, &current_digest, &old_digest)) {
-            other.digest = current_digest;
+            if (mode == .apply) other.digest = current_digest;
             outcome.diverged += 1;
             continue;
         }
-        files.writeAllAbsolute(io, other.path, content) catch {
-            outcome.failed += 1;
-            continue;
-        };
-        other.digest = new_digest;
+        switch (mode) {
+            .apply => {
+                files.writeAllAbsolute(io, other.path, content) catch {
+                    outcome.failed += 1;
+                    continue;
+                };
+                other.digest = new_digest;
+            },
+            .dry_run => {},
+        }
         outcome.synced += 1;
     }
-    entry.digest = new_digest;
-    try collection.rebuildGroups(gpa);
+    switch (mode) {
+        .apply => {
+            entry.digest = new_digest;
+            try collection.rebuildGroups(gpa);
+        },
+        .dry_run => {},
+    }
     return outcome;
 }
 
@@ -337,6 +378,43 @@ test "applyEdit skips a copy that changed on disk" {
     try std.testing.expectEqualStrings("new", c);
     // The edit spans a and c; the drifted b stands alone.
     try std.testing.expectEqual(@as(usize, 2), collection.groups.items.len);
+}
+
+test "previewEdit reports changes without writing or mutating the collection" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |sub_path| try tmp.dir.createDirPath(io, sub_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/AGENTS.md", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c/AGENTS.md", .data = "drift" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var collection = try scan.scan(gpa, io, root);
+    defer collection.deinit(gpa);
+
+    const old_digest = files.digest("old");
+    const new_digest = files.digest("new");
+    const outcome = try previewEdit(
+        gpa,
+        io,
+        &collection,
+        entryIndexOf(&collection, "a/AGENTS.md"),
+        old_digest,
+        "new",
+        new_digest,
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), outcome.synced);
+    try std.testing.expectEqual(@as(usize, 0), outcome.diverged);
+    try std.testing.expectEqual(@as(usize, 0), outcome.failed);
+    const b = try tmp.dir.readFileAlloc(io, "b/AGENTS.md", gpa, .limited(1024));
+    defer gpa.free(b);
+    try std.testing.expectEqualStrings("old", b);
+    const entry = collection.entries.items[entryIndexOf(&collection, "a/AGENTS.md")];
+    try std.testing.expectEqual(old_digest, entry.digest);
 }
 
 test "applyEdit counts a vanished copy as failed" {

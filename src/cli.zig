@@ -1,9 +1,11 @@
-//! Non-interactive subcommands: list, groups and status.
+//! Non-interactive subcommands: list, groups, status and sync.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const editor_mod = @import("editor.zig");
+const files = @import("files.zig");
 const scan = @import("scan.zig");
 
 const usage =
@@ -11,6 +13,7 @@ const usage =
     \\  skillseek list [--json] [roots...]
     \\  skillseek groups [--json] [roots...]
     \\  skillseek status [roots...]
+    \\  skillseek sync <path> [--dry-run] [roots...]
     \\
     \\Roots default to .; list and groups accept --json.
     \\
@@ -56,11 +59,14 @@ pub fn run(
 const Problem = union(enum) {
     unknown_option: []const u8,
     option_not_allowed: []const u8,
+    missing_path,
 };
 
 const ParsedArgs = struct {
     roots: std.ArrayList([]const u8) = .empty,
+    path: ?[]const u8 = null,
     json: bool = false,
+    dry_run: bool = false,
     help: bool = false,
     problem: ?Problem = null,
 
@@ -103,6 +109,37 @@ fn parseScanArgs(
     return parsed;
 }
 
+fn parseSyncArgs(gpa: Allocator, args: []const []const u8) Allocator.Error!ParsedArgs {
+    var parsed: ParsedArgs = .{};
+    errdefer parsed.deinit(gpa);
+    var options = true;
+    for (args) |arg| {
+        if (options and std.mem.eql(u8, arg, "--")) {
+            options = false;
+            continue;
+        }
+        if (options and arg.len > 1 and arg[0] == '-') {
+            if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+                parsed.help = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--dry-run")) {
+                parsed.dry_run = true;
+                continue;
+            }
+            parsed.problem = .{ .unknown_option = arg };
+            return parsed;
+        }
+        if (parsed.path == null) {
+            parsed.path = arg;
+        } else {
+            try parsed.roots.append(gpa, arg);
+        }
+    }
+    if (!parsed.help and parsed.path == null) parsed.problem = .missing_path;
+    return parsed;
+}
+
 fn reportProblem(command: Command, problem: Problem, err: *Io.Writer) !void {
     switch (problem) {
         .unknown_option => |arg| try err.print("skillseek: unknown option '{s}'\n", .{arg}),
@@ -110,6 +147,7 @@ fn reportProblem(command: Command, problem: Problem, err: *Io.Writer) !void {
             "skillseek: option '{s}' is not valid for {s}\n",
             .{ arg, @tagName(command) },
         ),
+        .missing_path => try err.writeAll("skillseek: sync needs a file path\n"),
     }
     try err.writeAll("Run 'skillseek --help' for usage.\n");
 }
@@ -122,11 +160,10 @@ fn execute(
     out: *Io.Writer,
     err: *Io.Writer,
 ) !u8 {
-    if (command == .sync) {
-        try err.writeAll("skillseek: sync is not implemented yet\n");
-        return 1;
-    }
-    var parsed = try parseScanArgs(gpa, args, command != .status);
+    var parsed = switch (command) {
+        .list, .groups, .status => try parseScanArgs(gpa, args, command != .status),
+        .sync => try parseSyncArgs(gpa, args),
+    };
     defer parsed.deinit(gpa);
 
     if (parsed.problem) |problem| {
@@ -168,7 +205,7 @@ fn execute(
             }
             return 0;
         },
-        .sync => unreachable,
+        .sync => return runSync(gpa, io, parsed.path.?, roots, parsed.dry_run, out, err),
     }
 }
 
@@ -320,6 +357,75 @@ fn writeStatusName(
     }
 }
 
+fn resolvePath(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(gpa, &.{path});
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    return std.fs.path.resolve(gpa, &.{ cwd, path });
+}
+
+fn findEntry(collection: *const scan.Collection, path: []const u8) ?usize {
+    for (collection.entries.items, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.path, path)) return index;
+    }
+    return null;
+}
+
+fn runSync(
+    gpa: Allocator,
+    io: Io,
+    path: []const u8,
+    roots: []const []const u8,
+    dry_run: bool,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
+    const target = try resolvePath(gpa, io, path);
+    defer gpa.free(target);
+
+    var collection = try scan.scanAll(gpa, io, roots);
+    defer collection.deinit(gpa);
+
+    const entry_index = findEntry(&collection, target) orelse {
+        try err.print("skillseek: {s} is not a scanned target\n", .{target});
+        return 1;
+    };
+    const entry = &collection.entries.items[entry_index];
+
+    const content = files.readAllAbsolute(gpa, io, entry.path, .limited(files.max_file_bytes)) catch |problem| {
+        try err.print("skillseek: cannot read {s}: {t}\n", .{ entry.path, problem });
+        return 1;
+    };
+    defer gpa.free(content);
+    const fresh_digest = files.digest(content);
+    const old_digest = entry.digest;
+
+    const outcome = if (dry_run)
+        try editor_mod.previewEdit(gpa, io, &collection, entry_index, old_digest, content, fresh_digest)
+    else
+        try editor_mod.applyEdit(gpa, io, &collection, entry_index, old_digest, content, fresh_digest);
+
+    try writeSyncOutcome(out, target, outcome, dry_run);
+    return if (outcome.diverged > 0 or outcome.failed > 0) 1 else 0;
+}
+
+fn writeSyncOutcome(
+    out: *Io.Writer,
+    target: []const u8,
+    outcome: editor_mod.Outcome,
+    dry_run: bool,
+) !void {
+    if (outcome.synced == 0 and outcome.diverged == 0 and outcome.failed == 0) {
+        try out.print("nothing to sync for {s}\n", .{target});
+        return;
+    }
+    const verb = if (dry_run) "would sync" else "synced";
+    try out.print("{s} {d} copies of {s}", .{ verb, outcome.synced, target });
+    if (outcome.diverged > 0) try out.print(", {d} changed on disk", .{outcome.diverged});
+    if (outcome.failed > 0) try out.print(", {d} failed", .{outcome.failed});
+    try out.writeByte('\n');
+}
+
 fn makeFixture(tmp: *std.testing.TmpDir, gpa: Allocator, io: Io) ![:0]u8 {
     for ([_][]const u8{ "a", "b", "c" }) |sub_path| try tmp.dir.createDirPath(io, sub_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "a/AGENTS.md", .data = "same" });
@@ -356,6 +462,30 @@ test "parseScanArgs rejects options outside the command" {
     var parsed = try parseScanArgs(gpa, &.{"--json"}, false);
     defer parsed.deinit(gpa);
     try std.testing.expectEqualStrings("--json", parsed.problem.?.option_not_allowed);
+}
+
+test "parseSyncArgs accepts a path, roots and --dry-run" {
+    const gpa = std.testing.allocator;
+    var parsed = try parseSyncArgs(gpa, &.{ "--dry-run", "file", "root-a", "root-b" });
+    defer parsed.deinit(gpa);
+    try std.testing.expect(parsed.dry_run);
+    try std.testing.expectEqualStrings("file", parsed.path.?);
+    try std.testing.expectEqual(@as(usize, 2), parsed.roots.items.len);
+}
+
+test "parseSyncArgs honors -- before option-like paths" {
+    const gpa = std.testing.allocator;
+    var parsed = try parseSyncArgs(gpa, &.{ "--", "--dry-run" });
+    defer parsed.deinit(gpa);
+    try std.testing.expect(!parsed.dry_run);
+    try std.testing.expectEqualStrings("--dry-run", parsed.path.?);
+}
+
+test "parseSyncArgs requires a path" {
+    const gpa = std.testing.allocator;
+    var parsed = try parseSyncArgs(gpa, &.{"--dry-run"});
+    defer parsed.deinit(gpa);
+    try std.testing.expect(parsed.problem.? == .missing_path);
 }
 
 test "list prints one absolute path per line" {
@@ -561,6 +691,77 @@ test "status exits 0 without drift" {
     try std.testing.expectEqualStrings("no drift\n", out.written());
 }
 
+test "sync and dry-run report identical copies" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeFixture(&tmp, gpa, io);
+    defer gpa.free(root);
+    const target = try std.fs.path.join(gpa, &.{ root, "a/AGENTS.md" });
+    defer gpa.free(target);
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const dry_code = try execute(
+        gpa,
+        io,
+        .sync,
+        &.{ "--dry-run", target, root },
+        &out.writer,
+        &err.writer,
+    );
+    try std.testing.expectEqual(@as(u8, 0), dry_code);
+    const dry_expected = try std.fmt.allocPrint(
+        gpa,
+        "would sync 1 copies of {s}\n",
+        .{target},
+    );
+    defer gpa.free(dry_expected);
+    try std.testing.expectEqualStrings(dry_expected, out.written());
+
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    const code = try execute(gpa, io, .sync, &.{ target, root }, &out.writer, &err.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    const expected = try std.fmt.allocPrint(gpa, "synced 1 copies of {s}\n", .{target});
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, out.written());
+
+    const b = try tmp.dir.readFileAlloc(io, "b/AGENTS.md", gpa, .limited(1024));
+    defer gpa.free(b);
+    try std.testing.expectEqualStrings("same", b);
+}
+
+test "sync rejects a path the scanner did not find" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeFixture(&tmp, gpa, io);
+    defer gpa.free(root);
+    const missing = try std.fs.path.join(gpa, &.{ root, "nope" });
+    defer gpa.free(missing);
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const code = try execute(gpa, io, .sync, &.{ missing, root }, &out.writer, &err.writer);
+
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    const expected = try std.fmt.allocPrint(
+        gpa,
+        "skillseek: {s} is not a scanned target\n",
+        .{missing},
+    );
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, err.written());
+}
+
 test "invalid options exit 1 and explain the problem" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -588,6 +789,17 @@ test "invalid options exit 1 and explain the problem" {
     try std.testing.expectEqualStrings(
         "skillseek: option '--json' is not valid for status\n" ++
             "Run 'skillseek --help' for usage.\n",
+        err.written(),
+    );
+
+    out.clearRetainingCapacity();
+    err.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        @as(u8, 1),
+        try execute(gpa, io, .sync, &.{}, &out.writer, &err.writer),
+    );
+    try std.testing.expectEqualStrings(
+        "skillseek: sync needs a file path\nRun 'skillseek --help' for usage.\n",
         err.written(),
     );
 }
