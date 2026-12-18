@@ -145,3 +145,8 @@ editor.
 $ zig build test
 $ zig build fmt
 ```
+
+## License
+
+skillseek is free software, licensed under the GNU General Public License,
+version 3. The full text is in [LICENSE.md](LICENSE.md).
